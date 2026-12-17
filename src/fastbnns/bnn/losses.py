@@ -14,12 +14,11 @@ def kl_divergence_sampled(
     dist0: dist.Distribution, dist1: dist.Distribution, n_samples: int = 1
 ):
     """KL divergence KL(dist0||dist1) approximated by Monte Carlo sampling."""
-    kl_divergence = []
-    for _ in range(n_samples):
-        sample = dist0.rsample()
-        kl_divergence.append(dist0.log_prob(sample) - dist1.log_prob(sample))
+    # Draw all samples at once (a single batched rsample/log_prob instead of a loop).
+    samples = dist0.rsample(sample_shape=(n_samples,))
+    kl_divergence = dist0.log_prob(samples) - dist1.log_prob(samples)
 
-    return torch.stack(kl_divergence).mean(dim=0)
+    return kl_divergence.mean(dim=0)
 
 
 class KLDivergence(_Loss):
@@ -51,20 +50,19 @@ class KLDivergence(_Loss):
                 their prior.
         """
         kl = []
-        for module in model.named_modules():
-            module_parameters = [p for p in module[1].parameters() if p.requires_grad]
+        for name, module in model.named_modules():
+            # Cheap attribute checks come first so that the (recursive) parameter
+            # search only runs for Bayesian modules, stopping at the first learnable one.
             if (
-                hasattr(module[1], "compute_kl_divergence")
-                and (len(module_parameters) > 0)
-                and module[1].learn_var
+                hasattr(module, "compute_kl_divergence")
+                and module.learn_var
+                and any(p.requires_grad for p in module.parameters())
             ):
                 if isinstance(self.prior, dict):
                     # Pass the input prior dictionary for this module.
-                    kl.append(
-                        module[1].compute_kl_divergence(priors=self.prior[module[0]])
-                    )
+                    kl.append(module.compute_kl_divergence(priors=self.prior[name]))
                 else:
-                    kl.append(module[1].compute_kl_divergence(priors=self.prior))
+                    kl.append(module.compute_kl_divergence(priors=self.prior))
 
         return torch.stack(kl).sum()
 

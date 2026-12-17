@@ -115,17 +115,11 @@ class UnscentedTransform(MomentPropagator):
             # Input variance is None (zero) so we only need to account for module samples.
             # Propagate mean and variance.
             if self.n_module_samples > 1:
-                # Perform n_module_samples unscented transforms and combine results.
-                mu_samples = []
-                var_samples = []
-                for n in range(self.n_module_samples):
-                    # Forward pass through module.
-                    mu_samples.append(module(input.mu))
-
-                # Combine estimates from each unscented transform using law of total
-                # expectation and law of total variance.
-                mu = torch.stack(mu_samples).mean(dim=0)
-                var = torch.stack(mu_samples).var(dim=0)
+                # Perform n_module_samples forward passes and combine results.
+                samples = torch.stack(
+                    [module(input.mu) for _ in range(self.n_module_samples)]
+                )
+                var, mu = torch.var_mean(samples, dim=0)
             else:
                 # Forward pass through module.
                 mu = module(input.mu)
@@ -164,10 +158,8 @@ class UnscentedTransform(MomentPropagator):
 
                 # Combine estimates from each unscented transform using law of total
                 # expectation and law of total variance.
-                mu = torch.stack(mu_samples).mean(dim=0)
-                var = torch.stack(var_samples).mean(dim=0) + torch.stack(
-                    mu_samples
-                ).var(dim=0)
+                var_of_mu, mu = torch.var_mean(torch.stack(mu_samples), dim=0)
+                var = torch.stack(var_samples).mean(dim=0) + var_of_mu
             else:
                 # Compute output mean and variance.
                 samples = module(sigma_points)
@@ -233,7 +225,7 @@ class JointUnscentedTransform(MomentPropagator):
     ) -> types.MuVar:
         # If input and layer are both deterministic, we can just return the module call
         # without doing the unscented transform.
-        if not (module._learn_var or input.var):
+        if not module._learn_var and (input.var is None):
             return type(input)(module._module(input.mu), None)
 
         # Prepare input distribution sigma points.
@@ -380,10 +372,11 @@ class MonteCarlo(MomentPropagator):
                 [module(input_dist.sample()) for _ in range(self.n_samples)]
             )
 
+        var, mu = torch.var_mean(samples, dim=0)
         if return_samples:
-            return type(input)([samples.mean(dim=0), samples.var(dim=0)]), samples
+            return type(input)([mu, var]), samples
         else:
-            return type(input)([samples.mean(dim=0), samples.var(dim=0)])
+            return type(input)([mu, var])
 
 
 class Linear(MomentPropagator):
@@ -467,7 +460,7 @@ class ConvNd(MomentPropagator):
             )
             functional_kwargs = {
                 "stride": module._module.stride,
-                "padding": torch.nn.modules.utils._triple(0),
+                "padding": 0,
                 "dilation": module._module.dilation,
                 "groups": module._module.groups,
             }
