@@ -93,6 +93,18 @@ def implements(*functions: Callable[..., Any]):
     return decorator
 
 
+def has_variance(value: Any) -> bool:
+    """Determine whether any of `value` or its elements define a distribution."""
+    if isinstance(value, MuVar):
+        return value.var is not None
+    elif isinstance(value, (list, tuple)):
+        return any(has_variance(v) for v in value)
+    elif isinstance(value, dict):
+        return any(has_variance(v) for v in value.values())
+    else:
+        return False
+
+
 # Implement some commonly needed custom handlers.
 @implements(
     torch.nn.functional.avg_pool1d,
@@ -214,17 +226,6 @@ class MuVar:
 
         # Define several recursive helper functions to manage processing of
         # args and kwargs for unscented transform.
-        def has_variance(value: Any) -> bool:
-            """Determine whether any of `value` or its elements define a distribution."""
-            if isinstance(value, MuVar):
-                return value.var is not None
-            elif isinstance(value, (list, tuple)):
-                return any(has_variance(v) for v in value)
-            elif isinstance(value, dict):
-                return any(has_variance(v) for v in value.values())
-            else:
-                return False
-
         def select_sigma_point(value: Any, index: int) -> Any:
             """Replace each MuVar in `value` with the requested sigma point."""
             if isinstance(value, MuVar):
@@ -352,9 +353,15 @@ class MuVar:
             for k, v in kwargs.items():
                 kwargs_mu[k], kwargs_var[k] = split_muvar_args(v)
 
-            # Call the functional on mu and var independently.
+            # Call the functional on mu and var independently.  If no input has
+            # a variance, we skip the var call and keep var=None (zero).
             mu_out = func(*args_mu, **kwargs_mu)
-            var_out = func(*args_var, **kwargs_var)
+            if has_variance(args) or has_variance(kwargs):
+                var_out = func(*args_var, **kwargs_var)
+            elif isinstance(mu_out, tuple):
+                var_out = (None,) * len(mu_out)
+            else:
+                var_out = None
 
             # Repackage functional output as needed (e.g., torch.cat returns a
             # tensor, torch.unbind returns a tuple, ...).
@@ -613,14 +620,12 @@ class MuVar:
                     moment += coeff * (v**m) * (mu ** (n - 2 * m))
                 return moment
 
-            mu = normal_moment(mu=self.mu, v=self.var, n=input)
             if self.var is None:
-                var = None
-            else:
-                var = (
-                    normal_moment(mu=self.mu, v=self.var, n=2 * input)
-                    - normal_moment(mu=self.mu, v=self.var, n=input) ** 2
-                )
+                # With zero variance this reduces to standard exponentiation.
+                return MuVar(self.mu**input, None)
+
+            mu = normal_moment(mu=self.mu, v=self.var, n=input)
+            var = normal_moment(mu=self.mu, v=self.var, n=2 * input) - mu**2
             return MuVar(mu, var)
         else:
             raise NotImplementedError
@@ -646,12 +651,9 @@ class MuVar:
     def apply_method(self, name: str, *args, **kwargs) -> MuVar:
         """Generic apply_method() for methods that act separately on mu and var."""
         if self.var is None:
-            # If self.var is None (zero variance), we need to explicitly materialize the
-            # zeros tensor to accommodate arbitrary func().
-            return MuVar(
-                getattr(self.mu, name)(*args, **kwargs),
-                getattr(torch.zeros_like(self.mu), name)(*args, **kwargs),
-            )
+            # The methods in TENSOR_METHODS (e.g., .to(), .view()) map zeros to zeros,
+            # so we can keep var=None (zero) rather than materializing a zeros tensor.
+            return MuVar(getattr(self.mu, name)(*args, **kwargs), None)
         else:
             return MuVar(
                 getattr(self.mu, name)(*args, **kwargs),
@@ -667,26 +669,16 @@ class MuVar:
         # Assuming independence, we can directly apply mean to self.mu.
         x_mean = self.mu.mean(*args, **kwargs)
 
-        # To compute variance, we call the torch version of mean() with
-        # keepdim=True so we can account for the scaling factor:
-        # assuming independence, V[(x_0+x_1) / 2] = (V[x_0]+V[x_1]) / 4
+        # Assuming independence, the variance of a mean over n elements is the
+        # mean of the variances divided by n, e.g., V[(x_0+x_1) / 2] = (V[x_0]+V[x_1]) / 4
         if self.var is None:
             x_var = None
         else:
-            if (args == ()) and (kwargs == {}):
-                x_var = self.var.mean()
-                x_var /= self.var.numel()
-            else:
-                x_var = self.var.mean(*args, **(kwargs | {"keepdim": True}))
-                x_var /= (
-                    (torch.tensor(self.var.shape) / torch.tensor(x_var.shape))
-                    .prod()
-                    .squeeze()
-                )
-        if kwargs.pop("keepdim", None) is None:
-            return MuVar(x_mean, x_var)
-        else:
-            return MuVar(x_mean.squeeze(), None if x_var is None else x_var.squeeze())
+            x_var = self.var.mean(*args, **kwargs)
+            n_reduced = self.var.numel() // max(x_var.numel(), 1)
+            x_var = x_var / n_reduced
+
+        return MuVar(x_mean, x_var)
 
     def addcmul(self, tensor1, tensor2, *, value=1) -> torch.MuVar:
         """Custom implementation of torch.addcmul."""
