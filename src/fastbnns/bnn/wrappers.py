@@ -5,7 +5,6 @@ from collections.abc import Iterable
 import copy
 import functools
 import math
-import re
 import sys
 from typing import Any, Optional, Union
 
@@ -77,14 +76,9 @@ def isolate_leaf_module_names(module_names: list[str]) -> list[str]:
     leaf_names = []
     module_names.remove("")  # remove root module empty string
     for module in module_names[::-1]:
-        # If other modules are a prefix of this modules name, we'll assume they
-        # are this modules parent (hence not a leaf module).
-        children = []
-        for leaf in leaf_names:
-            matches = re.match(f"{module}\..*", leaf)
-            if matches is not None:
-                children.append(matches)
-        if len(children) == 0:
+        # If this module's name is a prefix of other module names, we'll assume it
+        # is their parent (hence not a leaf module).
+        if not any(leaf.startswith(f"{module}.") for leaf in leaf_names):
             leaf_names.append(module)
 
     return leaf_names
@@ -258,7 +252,9 @@ class ConstantSampler:
 
     def sample(self, sample_shape: Optional[Iterable] = None) -> torch.Tensor:
         """Return the constant value broadcast to `sample_shape`."""
-        return self.value.expand(torch.Size(sample_shape or ()))
+        # clone() materializes the expanded view so that each element has its own
+        # memory (in-place optimizer updates fail on stride-0 tensors).
+        return self.value.expand(torch.Size(sample_shape or ())).clone()
 
 
 class BayesianModuleBase(ABC, torch.nn.Module):
@@ -496,13 +492,22 @@ class BayesianModule(BayesianModuleBase):
 
     def get_named_sampler(self, name: str) -> torch.distributions.Distribution:
         """Initialize and return the requested module parameter sampler."""
-        if self._samplers[name] is None:
+        sampler = self._samplers[name]
+        if sampler is None:
             return None
-        else:
-            return self._samplers[name](
-                loc=self._module_params[name + "_mean"],
-                scale=self.scale_tform(self._module_params[name + "_rho"]),
-            )
+
+        # For torch distributions we skip argument validation since `scale` is positive
+        # by construction (validation adds overhead and forces a host-device sync on GPU).
+        # Custom samplers may not accept `validate_args`, so they're called as before.
+        sampler_kwargs = {}
+        if isinstance(sampler, type) and issubclass(sampler, dist.Distribution):
+            sampler_kwargs["validate_args"] = False
+
+        return sampler(
+            loc=self._module_params[name + "_mean"],
+            scale=self.scale_tform(self._module_params[name + "_rho"]),
+            **sampler_kwargs,
+        )
 
     @property
     def samplers(self) -> dict:
@@ -533,6 +538,11 @@ class BayesianModule(BayesianModuleBase):
     @property
     def module(self) -> torch.nn.Module:
         """Prepare a callable that acts like input `module` with random parameters."""
+        if len(self._module_params) == 0:
+            # This module has no parameters (e.g., an activation function), so we can
+            # skip the overhead of functional_call().
+            return self._module
+
         return functools.partial(
             torch.func.functional_call, self._module, self.module_params
         )
